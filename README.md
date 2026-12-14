@@ -16,11 +16,13 @@ sudo apt install ffmpeg poppler-utils python3-numpy python3-pil
 
 ## Usage
 
-1. Download the recording ZIP by changing the recording URL to this format, using your recording ID and server:
+1. Download the recording ZIP by appending `/output/export.zip?download=zip` to the recording URL. For example, change `https://vroom.um.ac.ir/abx123` to:
 
    ```text
-   https://vroom.um.ac.ir/p78kj7qd7iux/output/test.zip?download=zip
+   https://vroom.um.ac.ir/abx123/output/export.zip?download=zip
    ```
+
+   This downloads the recording as `export.zip`.
 
 2. Extract the ZIP. If the recording includes a shared PDF, download the original presentation and place it in the extracted directory, or specify its path with `--pdf`.
 
