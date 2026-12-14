@@ -107,6 +107,89 @@ def pdf_events(root):
     return sorted(events, key=lambda event: event[0])
 
 
+def annotation_events(root):
+    events = []
+    for path in sorted(root.glob('ftcontent*.xml')):
+        for message in xml_messages(path):
+            event = message.findtext('String') or ''
+            match = re.fullmatch(r'set_WB_So_(\d+)', event)
+            if not match:
+                continue
+            page = int(match.group(1))
+            time = int(message.findtext('./Object/time') or message.get('time')) / 1000
+            for entry in message.findall('./Array/Object'):
+                shape = entry.findtext('name') or ''
+                if not shape.isdecimal():
+                    continue
+                op = entry.findtext('code')
+                data = entry.find('newValue')
+                if op == 'delete':
+                    events.append((time, page, shape, None))
+                elif op == 'change' and data is not None and data.find('pts') is not None:
+                    events.append((time, page, shape, data))
+    return sorted(events, key=lambda event: event[0])
+
+
+def draw_annotations(page, shapes, coordinate_size):
+    from PIL import Image, ImageDraw
+
+    sx, sy = page.width / coordinate_size[0], page.height / coordinate_size[1]
+    result = page.convert('RGBA')
+    for data in sorted(shapes, key=lambda node: float(node.findtext('depth', '0'))):
+        x, y = (float(data.findtext(axis, '0')) for axis in ('x', 'y'))
+        width, height = (float(data.findtext(axis, '0')) for axis in ('width', 'height'))
+        points = [((x + width * float(point.findtext('x'))) * sx,
+                   (y + height * float(point.findtext('y'))) * sy)
+                  for point in data.findall('./pts/Object')]
+        if len(points) < 2:
+            continue
+        color = data.findtext('strokeCol', '0')
+        rgb = int(color[1:], 16) if color.startswith('#') else int(float(color))
+        alpha = round(255 * min(1, max(0, float(data.findtext('alpha', '1')))))
+        fill = (rgb >> 16 & 255, rgb >> 8 & 255, rgb & 255, alpha)
+        weight = max(1, round(float(data.findtext('strokeWeight', '2')) * sx))
+        ink = Image.new('RGBA', result.size)
+        ImageDraw.Draw(ink).line(points, fill=fill, width=weight, joint='curve')
+        result.alpha_composite(ink)
+    return result.convert('RGB')
+
+
+def viewport_timeline(events, annotations, stop):
+    """Snapshot the visible pages and their ink at each output video frame."""
+    buckets = {}
+    for time, view in events:
+        frame = math.ceil(time * FPS)
+        if frame / FPS < stop:
+            buckets.setdefault(frame, []).append((time, 0, view))
+    for time, page, shape, data in annotations:
+        frame = math.ceil(time * FPS)
+        if frame / FPS < stop:
+            buckets.setdefault(frame, []).append((time, 1, (page, shape, data)))
+
+    annotations_on_page = {}
+    view = None
+    previous = None
+    for frame, changes in sorted(buckets.items()):
+        for _, kind, change in sorted(changes, key=lambda change: (change[0], change[1])):
+            if kind == 0:
+                view = change
+                continue
+            page, shape, data = change
+            strokes = annotations_on_page.setdefault(page, {})
+            if data is None:
+                strokes.pop(shape, None)
+            else:
+                strokes[shape] = data
+        if view is None:
+            continue
+        visible = {page: tuple(annotations_on_page.get(page, {}).values()) for page in
+                   range(int(view['tPgNum']), int(view['bPgNum']) + 1)}
+        state = (view, visible)
+        if state != previous:
+            yield frame / FPS, view, visible
+            previous = state
+
+
 def write_concat(path, entries):
     with path.open('w', encoding='utf-8') as file:
         file.write('ffconcat version 1.0\n')
@@ -117,7 +200,7 @@ def write_concat(path, entries):
                 file.write(f'duration {duration:.6f}\n')
 
 
-def render_view(fields, pages, page_base, output):
+def render_view(fields, pages, page_base, output, ink, coordinate_size):
     from PIL import Image
 
     first = int(fields['tPgNum']) + (page_base == 0)
@@ -131,6 +214,9 @@ def render_view(fields, pages, page_base, output):
     for number in range(first, last + 1):
         with Image.open(pages[number - 1]) as page:
             resized = page.resize((WIDTH, page_height), Image.Resampling.LANCZOS)
+            strokes = ink.get(number - (page_base == 0), ())
+            if strokes:
+                resized = draw_annotations(resized, strokes, coordinate_size)
             paper.paste(resized, (0, (number - first) * (page_height + gap)))
     y0 = round(float(fields.get('tPgPct', '0')) * page_height)
     y1 = (last - first) * (page_height + gap) + round(float(fields.get('bPgPct', '1')) * page_height)
@@ -143,13 +229,43 @@ def render_view(fields, pages, page_base, output):
     canvas.save(output, quality=94, subsampling=0)
 
 
+def screen_interval(root, clip):
+    """Align the decodable screen frames with the recording clock."""
+    packet_times = probe(clip, 'packet=pts_time', 'v:0').splitlines()
+    timestamps = [float(t) for t in packet_times if t and t != 'N/A']
+    if not timestamps:
+        raise ValueError(f'No screen video packets in {clip.name}')
+    stream_start = None
+    stream_stop = None
+    index = root / 'indexstream.xml'
+    if index.exists():
+        for event in xml_messages(index):
+            action = event.findtext('String')
+            if action not in ('streamAdded', 'streamRemoved'):
+                continue
+            for stream in event.findall('./Array/Object'):
+                if (stream.findtext('streamName') or '').lstrip('/') != clip.stem:
+                    continue
+                start = stream.findtext('startTime')
+                end = event.findtext('./Object/time') or event.get('time')
+                if start:
+                    stream_start = int(start) / 1000
+                if action == 'streamRemoved' and end:
+                    stream_stop = int(end) / 1000
+    base = stream_start if stream_start is not None else offset(clip)
+    start = round((base + min(timestamps)) * FPS) / FPS
+    end = base + max(timestamps)
+    if stream_stop is not None:
+        # Keep the final decoded frame up to the stop event if the times nearly agree.
+        end = min(stream_stop, end + 1 / FPS)
+    return start, max(start + 1 / FPS, math.ceil(end * FPS) / FPS)
+
+
 def render_video(root, work, duration, pdf, page_base, skip_pdf):
     screens = []
     for clip in sorted(root.glob('screenshare*.flv')):
-        first_frame = float(probe(clip, 'stream=start_time', 'v:0'))
-        start = round((offset(clip) + first_frame) * FPS) / FPS
-        length = float(probe(clip, 'format=duration'))
-        end = min(duration, start + round(length * FPS) / FPS)
+        start, end = screen_interval(root, clip)
+        end = min(duration, end)
         if end > start:
             screens.append((start, end, clip))
     screens.sort()
@@ -162,9 +278,19 @@ def render_video(root, work, duration, pdf, page_base, skip_pdf):
     if pdf and not events:
         raise ValueError('No supported PDF viewport events found.')
     if pdf:
+        ink = annotation_events(root)
+        coordinate_size = None
+        if ink:
+            pdfinfo = sp.check_output(['pdfinfo', str(pdf)], text=True)
+            size = re.search(r'^Page size:\s*([\d.]+) x ([\d.]+) pts', pdfinfo, re.MULTILINE)
+            if not size:
+                raise ValueError(f'Could not identify page dimensions for annotations in {pdf}')
+            coordinate_size = tuple(map(float, size.groups()))
+            print(f'Found {len(ink)} recorded drawing updates and erasures', flush=True)
         sp.run(['pdftoppm', '-png', '-scale-to', str(WIDTH), str(pdf), str(work / 'page')], check=True)
         pages = sorted(work.glob('page-*.png'), key=lambda p: int(p.stem.split('-')[-1]))
         events = [(0 if i == 0 and t <= 1 else t, fields) for i, (t, fields) in enumerate(events)]
+    viewport_states = list(viewport_timeline(events, ink, duration)) if pdf else []
     files = []
     cursor = 0
     pad = f'scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad={WIDTH}:{HEIGHT}:(ow-iw)/2:(oh-ih)/2,setsar=1'
@@ -178,23 +304,22 @@ def render_video(root, work, duration, pdf, page_base, skip_pdf):
         if clip:
             print(f'Rendering {clip.name} at {start:.1f}s', flush=True)
             args += ['-i', clip, '-map', '0:v:0', '-vf', f'setpts=PTS-STARTPTS,fps={FPS},{pad},tpad=stop_mode=clone:stop_duration=2']
-        elif events and start == 0 and events[0][0] < end:
-            print('Rendering PDF viewport events', flush=True)
-            views = {}
-            for time, fields in events:
-                if time < end:
-                    views[time] = fields
-            timestamps = sorted(views)
+        elif any(start <= time < end for time, _, _ in viewport_states):
+            print(f'Rendering PDF viewport events at {start:.1f}s', flush=True)
+            views = [item for item in viewport_states if start <= item[0] < end]
+            earlier = [item for item in viewport_states if item[0] < start]
+            if earlier and views[0][0] > start:
+                views.insert(0, (start, *earlier[-1][1:]))
             entries = []
-            if timestamps[0] > 0:
+            if views[0][0] > start:
                 from PIL import Image
-                blank = work / 'intro.png'
-                Image.new('RGB', (WIDTH, HEIGHT), 'black').save(blank)
-                entries.append((blank, timestamps[0]))
-            for i, time in enumerate(timestamps):
-                view = work / f'view-{i:04}.jpg'
-                render_view(views[time], pages, page_base, view)
-                end_time = timestamps[i + 1] if i + 1 < len(timestamps) else end
+                blank = work / 'intro.jpg'
+                Image.new('RGB', (WIDTH, HEIGHT), 'black').save(blank, quality=94, subsampling=0)
+                entries.append((blank, views[0][0] - start))
+            for i, (time, fields, strokes) in enumerate(views):
+                view = work / f'view-{len(files):03}-{i:04}.jpg'
+                render_view(fields, pages, page_base, view, strokes, coordinate_size)
+                end_time = views[i + 1][0] if i + 1 < len(views) else end
                 entries.append((view, end_time - time))
             entries.append((view, None))
             playlist = work / 'slides.ffconcat'
@@ -203,7 +328,7 @@ def render_video(root, work, duration, pdf, page_base, skip_pdf):
                      '-vf', f'fps={FPS},setsar=1,tpad=stop_mode=clone:stop_duration=1']
         else:
             args += ['-f', 'lavfi', '-i', f'color=black:s={WIDTH}x{HEIGHT}:r={FPS}:d={length}']
-        run(*args, '-t', length, *VIDEO, output)
+        run('-stats_period', 15, '-stats', *args, '-t', length, *VIDEO, output)
         actual = float(probe(output, 'format=duration'))
         if abs(actual - length) > 0.06:
             raise ValueError(f'{output.name} rendered {actual}s, expected {length}s')
