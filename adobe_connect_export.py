@@ -12,6 +12,7 @@ import subprocess as sp
 from tempfile import TemporaryDirectory
 from textwrap import wrap
 import unicodedata
+from urllib.parse import urljoin, urlsplit
 import xml.etree.ElementTree as ET
 
 WIDTH, HEIGHT, FPS, RATE = 1920, 1088, 2, 16000
@@ -104,7 +105,60 @@ def pdf_events(root):
                         events.append((clock, fields))
     if len(documents) > 1:
         raise ValueError('Multiple PDF shares found. This exporter supports one shared PDF per recording.')
-    return sorted(events, key=lambda event: event[0])
+    return sorted(events, key=lambda event: event[0]), next(iter(documents), None)
+
+
+def pdf_download(root, document):
+    match = re.search(r'(?:^|/)([0-9]+)_pdfContent', document or '')
+    if not match:
+        return None, None
+    content_id = match.group(1)
+    name = None
+    for filename in ('indexstream.xml', 'mainstream.xml'):
+        path = root / filename
+        if not path.is_file():
+            continue
+        for message in xml_messages(path):
+            for entry in message.findall('./Array/Object/newValue'):
+                if entry.findtext('ctID') != content_id:
+                    continue
+                descriptor = entry.find('documentDescriptor')
+                if descriptor is None:
+                    continue
+                name = descriptor.findtext('theName') or name
+                link = descriptor.findtext('downloadUrl', '').strip()
+                if link:
+                    return name, link
+    return name, None
+
+
+def resolve_pdf(root, pdf, document, recording_url):
+    if pdf is not None and pdf.is_file():
+        return pdf
+    if pdf is None:
+        candidates = sorted(path for path in root.glob('*.pdf') if path.is_file())
+        if len(candidates) == 1:
+            return candidates[0]
+        if len(candidates) > 1:
+            raise ValueError('Multiple local PDFs found. Select the original presentation with --pdf.')
+
+    name, link = pdf_download(root, document)
+    message = [f'Shared PDF missing: {name or pdf or "original presentation"}']
+    if link:
+        parts = urlsplit(link)
+        if parts.scheme in ('http', 'https') and parts.hostname:
+            message.append(f'Download: {link}')
+        elif not parts.scheme and not parts.netloc:
+            if recording_url:
+                message.append(f'Download: {urljoin(recording_url, link)}')
+            else:
+                message.append(f'Download path: {link}')
+                message.append('Rerun with --recording-url URL to show the full download link.')
+    else:
+        message.append('The archive does not list a PDF download link.')
+    message.append('Save the PDF in the extracted directory or pass its path with --pdf, then rerun.')
+    message.append('Use --skip-pdf to export without PDF visuals.')
+    raise ValueError('\n'.join(message))
 
 
 def annotation_events(root):
@@ -261,7 +315,7 @@ def screen_interval(root, clip):
     return start, max(start + 1 / FPS, math.ceil(end * FPS) / FPS)
 
 
-def render_video(root, work, duration, pdf, page_base, skip_pdf):
+def render_video(root, work, duration, pdf, page_base, events):
     screens = []
     for clip in sorted(root.glob('screenshare*.flv')):
         start, end = screen_interval(root, clip)
@@ -269,14 +323,6 @@ def render_video(root, work, duration, pdf, page_base, skip_pdf):
         if end > start:
             screens.append((start, end, clip))
     screens.sort()
-    events = [] if skip_pdf else pdf_events(root)
-    if events and not pdf:
-        candidates = sorted(root.glob('*.pdf'))
-        if len(candidates) != 1:
-            raise ValueError('PDF events found. Supply the original presentation with --pdf, or use --skip-pdf.')
-        pdf = candidates[0]
-    if pdf and not events:
-        raise ValueError('No supported PDF viewport events found.')
     if pdf:
         ink = annotation_events(root)
         coordinate_size = None
@@ -424,6 +470,7 @@ def main():
     parser.add_argument('archive', type=Path, help='Directory containing the extracted FLV and XML files')
     parser.add_argument('-o', '--output', type=Path, required=True, help='Output .mkv path')
     parser.add_argument('--pdf', type=Path, help='Original presentation PDF, if not the sole PDF in the archive')
+    parser.add_argument('--recording-url', help='Original Adobe Connect recording URL, used for PDF download links')
     parser.add_argument('--video', type=Path, help='Skip rendering and add chat to an existing video')
     parser.add_argument('--skip-pdf', action='store_true', help='Export without PDF visuals')
     parser.add_argument('--page-base', type=int, choices=(0, 1), default=0, help='PDF event numbering convention')
@@ -441,6 +488,19 @@ def main():
         parser.error('An output, partial output, or ASS sidecar already exists. Choose a new output name.')
     if args.duration is not None and (not math.isfinite(args.duration) or args.duration < 0.5):
         parser.error('--duration must be at least 0.5 seconds.')
+    if args.recording_url:
+        url = urlsplit(args.recording_url)
+        if url.scheme not in ('http', 'https') or not url.hostname:
+            parser.error('--recording-url must be a full HTTP or HTTPS URL.')
+    pdf = args.pdf
+    events = []
+    if not args.video:
+        if not args.skip_pdf:
+            events, document = pdf_events(root)
+        if events:
+            pdf = resolve_pdf(root, pdf, document, args.recording_url)
+        elif pdf:
+            raise ValueError('No supported PDF viewport events found.')
     source = args.video or root / 'mainstream.flv'
     duration = float(probe(source, 'format=duration'))
     if args.duration is not None:
@@ -457,7 +517,7 @@ def main():
             mapping = ['-map', '0:v:0', '-map', '0:a:0?']
             track = 1
         else:
-            playlist = render_video(root, work, duration, args.pdf, args.page_base, args.skip_pdf)
+            playlist = render_video(root, work, duration, pdf, args.page_base, events)
             sound = render_audio(root, work, duration)
             command = ['-f', 'concat', '-safe', '0', '-i', playlist, '-i', sound]
             mapping = ['-map', '0:v:0', '-map', '1:a:0']
